@@ -227,3 +227,52 @@ def test_saved_runs_crud(tmp_path, monkeypatch) -> None:
     r_del = client.delete(f"/api/saved-runs/{rid}")
     assert r_del.status_code == 200
     assert client.get("/api/saved-runs").json()["runs"] == []
+
+
+def test_anonymous_and_owner_isolation(tmp_path, monkeypatch) -> None:
+    """Anonymous sessions stay isolated; legacy/owner snapshots require Owner login."""
+    import json
+    import osint_agent.api.server as srv
+
+    saved_dir = tmp_path / "saved_runs"
+    saved_dir.mkdir(parents=True, exist_ok=True)
+    # Pre-existing owner/legacy snapshot (no owner_id field -> defaults to 'owner')
+    (saved_dir / "private_owner_run.json").write_text(
+        json.dumps({"id": "private_owner_run", "name": "Private Profile", "nodes": [{"data": {"id": "p0"}}], "edges": []}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(srv, "SAVED_RUNS_DIR", saved_dir)
+    monkeypatch.setenv("OSINT_ADMIN_PASSWORD", "secret-owner-pass")
+
+    anon_a = TestClient(app)
+    anon_b = TestClient(app)
+
+    # 1. Anonymous visitors cannot list, load, delete owner snapshots or see demo runs
+    assert anon_a.get("/api/auth/me").json()["role"] == "anon"
+    assert anon_a.get("/api/saved-runs").json()["runs"] == []
+    assert anon_a.get("/api/demo-runs").json()["runs"] == []
+    assert anon_a.get("/api/saved-runs/private_owner_run").status_code == 403
+    assert anon_a.delete("/api/saved-runs/private_owner_run").status_code == 403
+
+    # 2. Anonymous visitor A saves a snapshot; visitor B cannot see or delete it
+    r_a = anon_a.post("/api/saved-runs", json={"name": "Anon A Scan", "nodes": [], "edges": []})
+    assert r_a.status_code == 200
+    rid_a = r_a.json()["id"]
+    assert len(anon_a.get("/api/saved-runs").json()["runs"]) == 1
+    assert anon_b.get("/api/saved-runs").json()["runs"] == []
+    assert anon_b.get(f"/api/saved-runs/{rid_a}").status_code == 403
+    assert anon_b.delete(f"/api/saved-runs/{rid_a}").status_code == 403
+
+    # 3. Wrong owner password rejected, right password grants access, logout isolates again
+    assert anon_a.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+    r_login = anon_a.post("/api/auth/login", json={"password": "secret-owner-pass"})
+    assert r_login.status_code == 200
+    assert r_login.json()["authenticated"] is True
+    assert len(anon_a.get("/api/saved-runs").json()["runs"]) == 2
+    assert anon_a.get("/api/saved-runs/private_owner_run").status_code == 200
+
+    r_logout = anon_a.post("/api/auth/logout")
+    assert r_logout.status_code == 200
+    assert anon_a.get("/api/auth/me").json()["role"] == "anon"
+    assert anon_a.get("/api/saved-runs").json()["runs"] == []
+    assert anon_a.get("/api/saved-runs/private_owner_run").status_code == 403

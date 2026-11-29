@@ -244,7 +244,7 @@
             <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap: var(--space-3); margin-top: var(--space-1);">
               <div style="display:flex; align-items:center; gap: var(--space-3); flex-wrap:wrap;">
                 <button type="button" class="btn btn-primary" id="btn-launch-scan" disabled>Start Investigation</button>
-                <button type="button" class="btn" id="btn-load-demo">Load Recorded Run</button>
+                <button type="button" class="btn" id="btn-load-demo" style="display:${window.OSINT_STATE?.auth?.authenticated ? "inline-flex" : "none"};">Load Recorded Run</button>
                 <span class="mono" id="auth-helper-text" style="font-size:11px; color:var(--text-muted);">Confirm authorization to continue</span>
               </div>
               <span class="mono" style="font-size:12px; color: var(--status-error);" id="launch-error"></span>
@@ -376,7 +376,10 @@
       const data = await r.json();
       const runs = (data.runs || []).filter((run) => !pendingDeletes.has(run.id));
       if (!runs.length) {
-        el.textContent = "No saved snapshots yet. Run a scan and click \"Save Snapshot\" on the Results tab.";
+        const isOwner = Boolean(window.OSINT_STATE?.auth?.authenticated);
+        el.textContent = isOwner
+          ? "No saved snapshots yet. Run a scan and click \"Save Snapshot\" on the Results tab."
+          : "Anonymous session active. Snapshots you save stay private to your browser session.";
         return;
       }
       el.innerHTML = runs.map((run) => {

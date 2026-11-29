@@ -7,6 +7,7 @@
     activeView: "launch",
     theme: localStorage.getItem("osint_theme") || "dark",
     runState: "idle", // idle | running | completed | stopped | partial | error
+    auth: { role: "anon", authenticated: false, sid: "" },
     jobId: null,
     nodes: [],
     edges: [],
@@ -301,6 +302,139 @@
     document.addEventListener("keydown", onKey);
   }
 
+  async function refreshAuth() {
+    try {
+      const r = await fetch("/api/auth/me");
+      if (!r.ok) return;
+      const data = await r.json();
+      state.auth = {
+        role: data.role || "anon",
+        authenticated: Boolean(data.authenticated),
+        sid: data.sid || "",
+      };
+      const btn = document.getElementById("btn-auth-toggle");
+      if (btn) {
+        if (state.auth.authenticated) {
+          btn.textContent = "Owner";
+          btn.className = "btn btn-sm badge-confirmed";
+          btn.setAttribute("data-tooltip", "Signed in as Owner — click to switch to Anonymous");
+        } else {
+          btn.textContent = "Anonymous";
+          btn.className = "btn btn-sm";
+          btn.setAttribute("data-tooltip", "Anonymous isolated session — click to sign in as Owner");
+        }
+      }
+      const demoBtn = document.getElementById("btn-load-demo");
+      if (demoBtn) {
+        demoBtn.style.display = state.auth.authenticated ? "inline-flex" : "none";
+      }
+    } catch (_) {}
+  }
+
+  function openAuthModal() {
+    if (document.getElementById("osint-auth-modal")) return;
+    const prev = document.activeElement;
+    const modal = document.createElement("div");
+    modal.id = "osint-auth-modal";
+    modal.className = "modal-backdrop";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-label", "Session & Owner Login");
+
+    const isOwner = state.auth?.authenticated;
+    modal.innerHTML = `
+      <div class="card modal-dialog" style="width:min(420px, 100%); gap:14px;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <div>
+            <div class="field-label" style="margin-bottom:2px;">Access Isolation</div>
+            <strong style="font-size:16px;">${isOwner ? "Owner Session Active" : "Session & Owner Login"}</strong>
+          </div>
+          <button type="button" class="btn btn-sm" id="btn-close-auth">Esc</button>
+        </div>
+        ${isOwner ? `
+          <p style="margin:0; font-size:13px; color:var(--text-secondary);">You are signed in as <strong>Owner</strong> and can view or manage all saved profiles and snapshots.</p>
+          <div style="display:flex; justify-content:flex-end; gap:8px;">
+            <button type="button" class="btn btn-sm btn-danger" id="btn-auth-logout">Switch to Anonymous</button>
+          </div>
+        ` : `
+          <p style="margin:0; font-size:13px; color:var(--text-secondary); line-height:1.5;">You are browsing in an isolated <strong>Anonymous</strong> session. Only scans and snapshots saved in your session are visible here. Owner login is required to access saved private profiles.</p>
+          <form id="owner-login-form" style="display:flex; flex-direction:column; gap:10px;">
+            <div>
+              <label class="field-label" for="owner-password-input">Owner Password</label>
+              <input type="password" class="input" id="owner-password-input" placeholder="Enter OSINT_ADMIN_PASSWORD" autocomplete="current-password" required>
+            </div>
+            <div class="mono" id="owner-login-error" style="font-size:11px; color:var(--status-error); min-height:14px;"></div>
+            <div style="display:flex; justify-content:flex-end; gap:8px;">
+              <button type="button" class="btn btn-sm" id="btn-auth-anon-ok">Stay Anonymous</button>
+              <button type="submit" class="btn btn-sm btn-primary" id="btn-owner-submit">Sign In as Owner</button>
+            </div>
+          </form>
+        `}
+      </div>
+    `;
+    document.body.appendChild(modal);
+    requestAnimationFrame(() => modal.classList.add("open"));
+
+    const close = () => {
+      modal.classList.remove("open");
+      document.removeEventListener("keydown", onKey);
+      setTimeout(() => modal.remove(), 200);
+      if (prev && typeof prev.focus === "function") prev.focus({ preventScroll: true });
+    };
+    const onKey = (e) => { if (e.key === "Escape") close(); };
+    modal.addEventListener("click", (e) => { if (e.target === modal) close(); });
+    document.getElementById("btn-close-auth")?.addEventListener("click", close);
+    document.getElementById("btn-auth-anon-ok")?.addEventListener("click", close);
+    document.addEventListener("keydown", onKey);
+
+    if (isOwner) {
+      document.getElementById("btn-auth-logout")?.addEventListener("click", async () => {
+        await fetch("/api/auth/logout", { method: "POST" });
+        state.jobId = null;
+        state.nodes = [];
+        state.edges = [];
+        state.auditEvents = [];
+        document.getElementById("header-job-id").textContent = "--";
+        document.getElementById("header-node-count").textContent = "0";
+        document.getElementById("header-edge-count").textContent = "0";
+        document.getElementById("nav-badge-results").textContent = "0";
+        document.getElementById("nav-badge-audit").textContent = "0";
+        await refreshAuth();
+        if (typeof window.refreshSavedRuns === "function") window.refreshSavedRuns();
+        if (typeof window.onGraphUpdated === "function") window.onGraphUpdated();
+        if (typeof window.onAuditUpdated === "function") window.onAuditUpdated();
+        toast("Switched to isolated Anonymous session", "info");
+        close();
+      });
+    } else {
+      const pwInput = document.getElementById("owner-password-input");
+      pwInput?.focus({ preventScroll: true });
+      document.getElementById("owner-login-form")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const errEl = document.getElementById("owner-login-error");
+        const pw = pwInput?.value || "";
+        try {
+          const resp = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: pw }),
+          });
+          if (!resp.ok) {
+            const d = await resp.json().catch(() => ({}));
+            if (errEl) errEl.textContent = d.detail || "Login failed.";
+            return;
+          }
+          await refreshAuth();
+          if (typeof window.refreshSavedRuns === "function") window.refreshSavedRuns();
+          toast("Signed in as Owner", "success");
+          close();
+        } catch (err) {
+          if (errEl) errEl.textContent = err.message;
+        }
+      });
+    }
+  }
+
   window.OSINT_UI = {
     switchView,
     openInspector,
@@ -311,12 +445,17 @@
     decodeEntities,
     esc,
     openShortcutsModal,
+    refreshAuth,
+    openAuthModal,
   };
 
   document.addEventListener("DOMContentLoaded", () => {
     applyTheme(state.theme);
     setRunState("idle");
     initTooltipProvider();
+    refreshAuth();
+
+    document.getElementById("btn-auth-toggle")?.addEventListener("click", openAuthModal);
 
     document.getElementById("theme-toggle")?.addEventListener("click", () => {
       applyTheme(state.theme === "dark" ? "light" : "dark");

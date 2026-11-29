@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
+import secrets
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,7 +17,7 @@ from typing import Any, AsyncGenerator
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AliasChoices, BaseModel, Field
 
@@ -57,13 +61,117 @@ async def serve_dashboard() -> FileResponse:
 # In-memory store for investigation jobs
 JOBS: dict[str, JobState] = {}
 
+SESSION_COOKIE_NAME = "osint_session"
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_SECRET_FILE = _REPO_ROOT / "data" / ".session_secret"
+_CACHED_SECRET: bytes | None = None
+
+
+def _get_session_secret() -> bytes:
+    global _CACHED_SECRET
+    env_sec = os.getenv("OSINT_SESSION_SECRET", "").strip()
+    if env_sec:
+        return env_sec.encode("utf-8")
+    if _CACHED_SECRET is not None:
+        return _CACHED_SECRET
+    try:
+        if _SECRET_FILE.exists():
+            raw = _SECRET_FILE.read_text(encoding="utf-8").strip()
+            if raw:
+                _CACHED_SECRET = raw.encode("utf-8")
+                return _CACHED_SECRET
+        _SECRET_FILE.parent.mkdir(parents=True, exist_ok=True)
+        generated = secrets.token_urlsafe(32)
+        _SECRET_FILE.write_text(generated, encoding="utf-8")
+        try:
+            _SECRET_FILE.chmod(0o600)
+        except Exception:
+            pass
+        _CACHED_SECRET = generated.encode("utf-8")
+        return _CACHED_SECRET
+    except Exception:
+        _CACHED_SECRET = secrets.token_urlsafe(32).encode("utf-8")
+        return _CACHED_SECRET
+
+
+def _sign_session(sid: str, role: str) -> str:
+    payload = json.dumps({"sid": sid, "role": role}, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(_get_session_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def _verify_session(token: str | None) -> dict[str, str] | None:
+    if not token or "." not in token:
+        return None
+    try:
+        b64, sig = token.rsplit(".", 1)
+        expected = hmac.new(_get_session_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        padded = b64 + "=" * (-len(b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        sid = str(data.get("sid") or "")
+        role = str(data.get("role") or "")
+        if sid and role in ("owner", "anon"):
+            return {"sid": sid, "role": role}
+    except Exception:
+        return None
+    return None
+
+
+def _new_anon_session() -> dict[str, str]:
+    return {"sid": f"anon_{uuid.uuid4().hex[:16]}", "role": "anon"}
+
+
+def _get_session(request: Request) -> dict[str, str]:
+    sess = getattr(request.state, "session", None)
+    if isinstance(sess, dict) and sess.get("sid"):
+        return sess
+    parsed = _verify_session(request.cookies.get(SESSION_COOKIE_NAME))
+    if not parsed:
+        parsed = _new_anon_session()
+    request.state.session = parsed
+    return parsed
+
+
+def _set_session_cookie(resp: Any, request: Request, sess: dict[str, str]) -> None:
+    token = _sign_session(sess["sid"], sess["role"])
+    fwd_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    is_https = request.url.scheme == "https" or fwd_proto == "https"
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        max_age=60 * 60 * 24 * 30,
+        path="/",
+    )
+
+
+@app.middleware("http")
+async def session_cookie_middleware(request: Request, call_next: Any) -> Any:
+    raw = request.cookies.get(SESSION_COOKIE_NAME)
+    sess = _verify_session(raw)
+    issued_new = False
+    if not sess:
+        sess = _new_anon_session()
+        issued_new = True
+    request.state.session = sess
+    response = await call_next(request)
+    if issued_new and SESSION_COOKIE_NAME not in (response.headers.get("set-cookie") or ""):
+        _set_session_cookie(response, request, sess)
+    return response
+
 
 class JobState:
     """State tracking for an autonomous investigation job."""
 
-    def __init__(self, job_id: str, request_data: dict[str, Any]) -> None:
+    def __init__(self, job_id: str, request_data: dict[str, Any], owner_id: str | None = None) -> None:
         self.job_id = job_id
         self.request_data = request_data
+        self.owner_id = owner_id
         self.status = "queued"
         self.created_at = datetime.now(timezone.utc).isoformat()
         self.started_at: str | None = None
@@ -429,9 +537,57 @@ async def list_collectors() -> dict[str, Any]:
     return {"count": len(items), "collectors": items}
 
 
+class LoginRequest(BaseModel):
+    password: str = Field(..., min_length=1)
+
+
+@app.get("/api/auth/me", tags=["Auth"])
+async def auth_me(request: Request) -> dict[str, Any]:
+    """Return current session role (owner vs isolated anonymous session)."""
+    sess = _get_session(request)
+    return {
+        "role": sess["role"],
+        "sid": sess["sid"],
+        "authenticated": sess["role"] == "owner",
+        "owner_login_configured": bool(os.getenv("OSINT_ADMIN_PASSWORD", "").strip()),
+    }
+
+
+@app.post("/api/auth/login", tags=["Auth"])
+async def auth_login(req: LoginRequest, request: Request) -> JSONResponse:
+    """Authenticate as Owner using OSINT_ADMIN_PASSWORD to view & manage owner snapshots."""
+    admin_pw = os.getenv("OSINT_ADMIN_PASSWORD", "").strip()
+    if not admin_pw:
+        raise HTTPException(
+            status_code=503,
+            detail="Owner login is not configured on this server (set OSINT_ADMIN_PASSWORD in .env).",
+        )
+    if not hmac.compare_digest(req.password, admin_pw):
+        raise HTTPException(status_code=401, detail="Invalid owner password.")
+    sess = {"sid": "owner", "role": "owner"}
+    request.state.session = sess
+    resp = JSONResponse({"status": "authenticated", "role": "owner", "sid": "owner", "authenticated": True})
+    _set_session_cookie(resp, request, sess)
+    return resp
+
+
+@app.post("/api/auth/logout", tags=["Auth"])
+@app.post("/api/auth/anonymous", tags=["Auth"])
+async def auth_anonymous(request: Request) -> JSONResponse:
+    """Switch to a fresh isolated anonymous session."""
+    sess = _new_anon_session()
+    request.state.session = sess
+    resp = JSONResponse({"status": "anonymous", "role": "anon", "sid": sess["sid"], "authenticated": False})
+    _set_session_cookie(resp, request, sess)
+    return resp
+
+
 @app.get("/api/demo-runs", tags=["System"])
-async def list_recorded_runs() -> dict[str, Any]:
-    """List recorded local audit_job_*.jsonl files for offline UI replay."""
+async def list_recorded_runs(request: Request) -> dict[str, Any]:
+    """List recorded local audit_job_*.jsonl files (owner-only)."""
+    sess = _get_session(request)
+    if sess["role"] != "owner":
+        return {"runs": []}
     root = Path(__file__).resolve().parent.parent.parent
     runs = []
     for p in sorted(root.glob("audit_job_*.jsonl"))[:10]:
@@ -468,15 +624,25 @@ def _safe_run_path(run_id: str) -> Path:
     return SAVED_RUNS_DIR / f"{clean}.json"
 
 
+def _can_access_snapshot(sess: dict[str, str], snap: dict[str, Any]) -> bool:
+    if sess["role"] == "owner":
+        return True
+    owner_id = str(snap.get("owner_id") or "owner")
+    return owner_id == sess["sid"]
+
+
 @app.get("/api/saved-runs", tags=["System"])
-async def list_saved_runs() -> dict[str, Any]:
-    """List user-saved investigation snapshots for quick access."""
+async def list_saved_runs(request: Request) -> dict[str, Any]:
+    """List saved investigation snapshots visible to the current session (owner or own anon session)."""
     if not SAVED_RUNS_DIR.exists():
         return {"runs": []}
+    sess = _get_session(request)
     runs = []
     for p in sorted(SAVED_RUNS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
+            if not _can_access_snapshot(sess, d):
+                continue
             runs.append(
                 {
                     "id": p.stem,
@@ -485,6 +651,7 @@ async def list_saved_runs() -> dict[str, Any]:
                     "created_at": d.get("created_at"),
                     "nodes_count": len(d.get("nodes") or []),
                     "edges_count": len(d.get("edges") or []),
+                    "owner_id": d.get("owner_id") or "owner",
                 }
             )
         except Exception:
@@ -493,15 +660,17 @@ async def list_saved_runs() -> dict[str, Any]:
 
 
 @app.post("/api/saved-runs", tags=["System"])
-async def save_run_snapshot(req: SaveRunRequest) -> dict[str, Any]:
-    """Persist an investigation snapshot to disk for quick reload."""
+async def save_run_snapshot(req: SaveRunRequest, request: Request) -> dict[str, Any]:
+    """Persist an investigation snapshot scoped to the current owner or anonymous session."""
     import re
 
+    sess = _get_session(request)
     SAVED_RUNS_DIR.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^A-Za-z0-9_-]+", "_", req.name.strip()).strip("_")[:40] or "snapshot"
     run_id = f"{slug}_{uuid.uuid4().hex[:6]}"
     payload = {
         "id": run_id,
+        "owner_id": sess["sid"],
         "name": req.name.strip(),
         "job_id": req.job_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -521,20 +690,26 @@ async def save_run_snapshot(req: SaveRunRequest) -> dict[str, Any]:
 
 
 @app.get("/api/saved-runs/{run_id}", tags=["System"])
-async def get_saved_run(run_id: str) -> dict[str, Any]:
-    """Load a previously saved investigation snapshot."""
+async def get_saved_run(run_id: str, request: Request) -> dict[str, Any]:
+    """Load a previously saved investigation snapshot if authorized."""
     p = _safe_run_path(run_id)
     if not p.exists():
         raise HTTPException(status_code=404, detail="Saved run not found.")
-    return json.loads(p.read_text(encoding="utf-8"))
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not _can_access_snapshot(_get_session(request), data):
+        raise HTTPException(status_code=403, detail="Access denied: snapshot belongs to another session.")
+    return data
 
 
 @app.delete("/api/saved-runs/{run_id}", tags=["System"])
-async def delete_saved_run(run_id: str) -> dict[str, Any]:
-    """Delete a saved investigation snapshot."""
+async def delete_saved_run(run_id: str, request: Request) -> dict[str, Any]:
+    """Delete a saved investigation snapshot if authorized."""
     p = _safe_run_path(run_id)
     if not p.exists():
         raise HTTPException(status_code=404, detail="Saved run not found.")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not _can_access_snapshot(_get_session(request), data):
+        raise HTTPException(status_code=403, detail="Access denied: snapshot belongs to another session.")
     p.unlink()
     return {"status": "deleted", "id": run_id}
 
@@ -653,6 +828,7 @@ async def parse_seeds_endpoint(req: ParseSeedsRequest) -> dict[str, Any]:
 
 @app.post("/api/analyze-image", tags=["Image & Geo"])
 async def analyze_image_endpoint(
+    request: Request,
     file: UploadFile = File(...),
     consent_confirmed: bool = Form(False),
 ) -> dict[str, Any]:
@@ -678,7 +854,8 @@ async def analyze_image_endpoint(
 
     meta = extract_image_metadata(image_bytes)
     job_id = uuid.uuid4().hex[:12]
-    job = JobState(job_id=job_id, request_data={"filename": file.filename, "kind": "image"})
+    sess = _get_session(request)
+    job = JobState(job_id=job_id, request_data={"filename": file.filename, "kind": "image"}, owner_id=sess["sid"])
     job.status = "running"
     job.started_at = datetime.now(timezone.utc).isoformat()
     JOBS[job_id] = job
@@ -826,6 +1003,15 @@ async def analyze_image_endpoint(
     }
 
 
+def _authorize_job(job: JobState | None, job_id: str, request: Request) -> JobState:
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Investigation job '{job_id}' not found.")
+    sess = _get_session(request)
+    if job.owner_id and sess["role"] != "owner" and job.owner_id != sess["sid"]:
+        raise HTTPException(status_code=403, detail="Access denied: investigation belongs to another session.")
+    return job
+
+
 @app.post(
     "/api/investigate",
     status_code=status.HTTP_202_ACCEPTED,
@@ -834,6 +1020,7 @@ async def analyze_image_endpoint(
 async def start_investigation(
     req: InvestigateRequest,
     background_tasks: BackgroundTasks,
+    request: Request,
 ) -> dict[str, Any]:
     """Submit a target to trigger autonomous OSINT reconnaissance and graph expansion.
 
@@ -854,7 +1041,8 @@ async def start_investigation(
         )
 
     job_id = uuid.uuid4().hex[:12]
-    job = JobState(job_id=job_id, request_data=req.model_dump())
+    sess = _get_session(request)
+    job = JobState(job_id=job_id, request_data=req.model_dump(), owner_id=sess["sid"])
     JOBS[job_id] = job
 
     # Launch background async runner (job.task is captured via asyncio.current_task inside runner)
@@ -869,11 +1057,9 @@ async def start_investigation(
 
 
 @app.post("/api/investigate/{job_id}/stop", tags=["Investigation"])
-async def stop_investigation(job_id: str) -> dict[str, Any]:
+async def stop_investigation(job_id: str, request: Request) -> dict[str, Any]:
     """Force-stop a running or queued investigation job."""
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail=f"Investigation job '{job_id}' not found.")
+    job = _authorize_job(JOBS.get(job_id), job_id, request)
 
     if job.status in ("completed", "failed", "refused", "stopped"):
         return {
@@ -896,11 +1082,9 @@ async def stop_investigation(job_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/investigate/{job_id}", tags=["Investigation"])
-async def get_investigation_status(job_id: str) -> dict[str, Any]:
+async def get_investigation_status(job_id: str, request: Request) -> dict[str, Any]:
     """Retrieve current status, statistics, and graph summary of an investigation."""
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail=f"Investigation job '{job_id}' not found.")
+    job = _authorize_job(JOBS.get(job_id), job_id, request)
 
     return {
         "job_id": job.job_id,
@@ -915,11 +1099,9 @@ async def get_investigation_status(job_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/graph/{job_id}", tags=["Graph"])
-async def get_investigation_graph(job_id: str) -> dict[str, Any]:
+async def get_investigation_graph(job_id: str, request: Request) -> dict[str, Any]:
     """Retrieve Cytoscape.js formatted graph nodes and edges for frontend visualization."""
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail=f"Investigation job '{job_id}' not found.")
+    job = _authorize_job(JOBS.get(job_id), job_id, request)
 
     return {
         "job_id": job.job_id,
@@ -929,11 +1111,9 @@ async def get_investigation_graph(job_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/audit/{job_id}", tags=["Audit"])
-async def get_investigation_audit(job_id: str) -> dict[str, Any]:
+async def get_investigation_audit(job_id: str, request: Request) -> dict[str, Any]:
     """Retrieve full audit log trail for a given investigation."""
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail=f"Investigation job '{job_id}' not found.")
+    job = _authorize_job(JOBS.get(job_id), job_id, request)
 
     return {
         "job_id": job.job_id,
@@ -943,11 +1123,9 @@ async def get_investigation_audit(job_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/investigate/{job_id}/stream", tags=["Streaming"])
-async def stream_investigation_events(job_id: str) -> StreamingResponse:
+async def stream_investigation_events(job_id: str, request: Request) -> StreamingResponse:
     """Server-Sent Events (SSE) streaming real-time audit decisions and node additions."""
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail=f"Investigation job '{job_id}' not found.")
+    job = _authorize_job(JOBS.get(job_id), job_id, request)
 
     queue: asyncio.Queue = asyncio.Queue()
     # Replay historical events to new subscriber
